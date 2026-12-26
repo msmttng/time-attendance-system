@@ -155,6 +155,20 @@ header .subtitle {
     background: rgba(255, 255, 255, 0.8);
 }
 
+/* 選んだ人のいまの打刻状況 */
+.user-status {
+    min-height: 20px;
+    margin: 10px 5px 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.user-status-in { color: #059669; }
+.user-status-out { color: #475569; }
+.user-status-none { color: #2563eb; }
+.user-status-checking { font-weight: 400; }
+
 .custom-select-wrapper::after {
     content: '▼';
     font-size: 12px;
@@ -191,6 +205,20 @@ header .subtitle {
 
 .btn:active {
     transform: scale(0.96);
+}
+
+.btn:disabled {
+    cursor: not-allowed;
+    box-shadow: none;
+}
+
+.btn:disabled:active {
+    transform: none;
+}
+
+.btn:focus-visible, .custom-select:focus-visible {
+    outline: 3px solid rgba(59, 130, 246, 0.6);
+    outline-offset: 2px;
 }
 
 .btn-primary {
@@ -277,4 +305,13 @@ footer {
     margin-top: 30px;
     font-size: 12px;
     color: var(--text-secondary);
+}
+
+/* 画面の背が低い端末（スマホの横向きなど）でも、下まで見られるようにする */
+@media (max-height: 720px) {
+    body.punch-page {
+        align-items: flex-start;
+        overflow-y: auto;
+        padding: 16px 0;
+    }
 }

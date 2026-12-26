@@ -8,6 +8,18 @@ let holidaysData = {};
 let monthlyLogs = [];
 let monthlyDailyData = [];
 let currentSelectedUserId = 'all'; // 'all' または 従業員ID
+const MONTH_SELECT_COUNT = 24; // 月の選択肢に出す月数（今月から過去へ）
+
+// 画面に埋め込む文字を無害化する（氏名や日報に < > " ' & が入っていても表示が崩れないように）
+function escapeHtml(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+// onclick="..." の中に入れる引数（文字列）を安全な形にする
+function jsArg(value) {
+    return escapeHtml(JSON.stringify(String(value == null ? '' : value)));
+}
 
 document.addEventListener('DOMContentLoaded', () => {
     initMonthSelector();
@@ -54,7 +66,7 @@ function initMonthSelector() {
     const select = document.getElementById('month-select');
     const now = new Date();
     
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < MONTH_SELECT_COUNT; i++) {
         const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
         const yyyy = d.getFullYear();
         const mm = String(d.getMonth() + 1).padStart(2, '0');
@@ -169,8 +181,8 @@ async function fetchDashboardData(monthStr) {
             // 現在の選択に応じて再描画
             refreshCurrentView();
         } else {
-            document.getElementById('log-tbody').innerHTML = `<tr><td colspan="4" style="text-align:center; color:red;">${dataLogs.message}</td></tr>`;
-            document.getElementById('aggregation-tbody').innerHTML = `<tr><td colspan="5" style="text-align:center; color:red;">${dataLogs.message}</td></tr>`;
+            document.getElementById('log-tbody').innerHTML = `<tr><td colspan="4" style="text-align:center; color:red;">${escapeHtml(dataLogs.message)}</td></tr>`;
+            document.getElementById('aggregation-tbody').innerHTML = `<tr><td colspan="5" style="text-align:center; color:red;">${escapeHtml(dataLogs.message)}</td></tr>`;
         }
 
     } catch (error) {
@@ -244,7 +256,7 @@ function renderAggregationDashboard(rawData, employeesSettings = {}) {
     
     rawData.forEach(row => {
         const dateObj = new Date(row.serverTime);
-        const userId = row.userId;
+        const userId = String(row.userId);
         const dayStr = String(dateObj.getDate()).padStart(2, '0');
         const typeText = row.type; 
         
@@ -318,7 +330,7 @@ function renderAggregationDashboard(rawData, employeesSettings = {}) {
         
         html += `
             <tr>
-                <td><strong>${user.name}</strong><br><span style="font-size: 11px; color: var(--text-secondary);">設定休憩: ${breakMinutes}分</span></td>
+                <td><strong>${escapeHtml((employeesSettings[userId] && employeesSettings[userId].name) || user.name)}</strong><br><span style="font-size: 11px; color: var(--text-secondary);">設定休憩: ${breakMinutes}分</span></td>
                 <td>${workDays} 日</td>
                 <td>${formatTime(totalGrossMinutes)}</td>
                 <td><span style="color:var(--accent-blue);font-weight:bold;">${formatTime(totalNetMinutes)}</span></td>
@@ -356,7 +368,7 @@ function renderIndividualView(userId) {
     const lastDay = new Date(year, month + 1, 0).getDate();
     
     // 対象月の全打刻を取得
-    const userLogs = monthlyLogs.filter(log => log.userId === userId);
+    const userLogs = monthlyLogs.filter(log => String(log.userId) === String(userId));
     
     // 日付ごとに整理
     const dailyLogs = {};
@@ -424,7 +436,7 @@ function renderIndividualView(userId) {
         }
         
         // 新設の「日別勤務データ」から有給、承認状態、日報を取得
-        const dailyState = monthlyDailyData.find(item => item.date === dateKey && item.userId === userId) || {};
+        const dailyState = monthlyDailyData.find(item => item.date === dateKey && String(item.userId) === String(userId)) || {};
         
         // 有給等の「区分」判定
         let typeVal = dailyState.type || '';
@@ -504,8 +516,8 @@ function renderIndividualView(userId) {
             // 未承認時はボタン表示
             approvalHtml = `
                 <div style="display: flex; gap: 5px; justify-content: center;">
-                    <button class="btn-small btn-success" onclick="updateDailyStatus('${dateKey}', '${userId}', '承認済み')" style="padding: 4px 8px; font-size: 11px;">承認する</button>
-                    <button class="btn-small btn-danger" onclick="updateDailyStatus('${dateKey}', '${userId}', '差戻し')" style="padding: 4px 8px; font-size: 11px;">差戻し</button>
+                    <button class="btn-small btn-success" onclick="updateDailyStatus(${jsArg(dateKey)}, ${jsArg(userId)}, ${jsArg('承認済み')})" style="padding: 4px 8px; font-size: 11px;">承認する</button>
+                    <button class="btn-small btn-danger" onclick="updateDailyStatus(${jsArg(dateKey)}, ${jsArg(userId)}, ${jsArg('差戻し')})" style="padding: 4px 8px; font-size: 11px;">差戻し</button>
                 </div>
             `;
         }
@@ -514,17 +526,17 @@ function renderIndividualView(userId) {
 
         html += `
             <tr ${rowClass}>
-                <td><button class="btn-small btn-primary" onclick="openEditDailyModal('${dateKey}', '${userId}', '${typeVal}', '${dailyState.status || ''}', '${dailyState.report || ''}', '${inStr !== '-' ? inStr : ''}', '${outStr !== '-' ? outStr : ''}')">編集</button></td>
-                <td><span style="font-weight: 500;">${typeVal || '-'}</span></td>
+                <td><button class="btn-small btn-primary" onclick="openEditDailyModal(${jsArg(dateKey)}, ${jsArg(userId)}, ${jsArg(typeVal)}, ${jsArg(dailyState.status || '')}, ${jsArg(dailyState.report || '')}, ${jsArg(inStr !== '-' ? inStr : '')}, ${jsArg(outStr !== '-' ? outStr : '')})">編集</button></td>
+                <td><span style="font-weight: 500;">${escapeHtml(typeVal || '-')}</span></td>
                 <td><span style="${dateColorStyle}">${shortDateStr}</span></td>
                 <td>${inStr}</td>
-                <td>${dayOfWeek === 6 && !user.endTime ? '13:30' : (user.endTime || '19:00')}</td>
+                <td>${escapeHtml(dayOfWeek === 6 && !user.endTime ? '13:30' : (user.endTime || '18:00'))}</td>
                 <td>${outStr}</td>
                 <td>${punch.in && punch.out ? ((dayOfWeek === 6) ? 0 : breakMinutes) + '分' : '-'}</td>
                 <td><strong>${formatMinutes(netMins)}</strong></td>
                 <td style="color: var(--accent-red);">${formatMinutes(overtimeMins)}</td>
                 <td style="text-align: center;">${approvalHtml}</td>
-                <td style="max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${dailyState.report || ''}">${dailyState.report || '-'}</td>
+                <td style="max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(dailyState.report || '')}">${escapeHtml(dailyState.report || '-')}</td>
             </tr>
         `;
     }
@@ -775,8 +787,8 @@ function exportIndividualCSV() {
     // CSVヘッダーの組み立て
     let csvRows = [];
     csvRows.push(`"スマート出退勤管理システム - 月間詳細勤務表"`);
-    csvRows.push(`"従業員名","${user.name}","対象月","${monthStr}"`);
-    csvRows.push(`"契約時間","${user.startTime || '13:00'}〜${user.endTime || '19:00'}","設定休憩","${user.breakMinutes || 0}分"`);
+    csvRows.push(`"従業員名","${String(user.name).replace(/"/g, '""')}","対象月","${monthStr}"`);
+    csvRows.push(`"契約時間","${(user.startTime && user.endTime) ? `${user.startTime}〜${user.endTime}` : '未設定'}","設定休憩","${user.breakMinutes || 0}分"`);
     csvRows.push(`"基本給与","${user.salary || 0}円","所定時間","${user.standardHours || 0}時間"`);
     csvRows.push(''); // 空行
     
@@ -796,7 +808,9 @@ function exportIndividualCSV() {
             const status = cols[9].textContent.trim();
             const report = cols[10].textContent.trim();
             
-            csvRows.push(`"${type}","${date}","${start}","${end}","${rest}","${net}","${over}","${status}","${report}"`);
+            // 値の中の " は "" にして、列がずれないようにする
+            const q = (v) => `"${String(v).replace(/"/g, '""')}"`;
+            csvRows.push([type, date, start, end, rest, net, over, status, report].map(q).join(','));
         }
     });
 
@@ -834,11 +848,11 @@ function renderLogTable(logs) {
         html += `
             <tr>
                 <td>${dateStr}</td>
-                <td>${log.userName}</td>
-                <td><span style="display:inline-block; padding:3px 8px; border-radius:4px; font-size:12px; font-weight:bold; ${log.type === '出勤' ? 'background:#dbeafe; color:#1e40af;' : 'background:#fee2e2; color:#b91c1c;'}">${log.type}</span></td>
+                <td>${escapeHtml(log.userName)}</td>
+                <td><span style="display:inline-block; padding:3px 8px; border-radius:4px; font-size:12px; font-weight:bold; ${log.type === '出勤' ? 'background:#dbeafe; color:#1e40af;' : 'background:#fee2e2; color:#b91c1c;'}">${escapeHtml(log.type)}</span></td>
                 <td>
-                    <button class="btn-small btn-primary" onclick="openEditLogModal(${log.rowNumber}, '${isoLocal}', '${log.type}')" style="margin-right: 5px;">編集</button>
-                    <button class="btn-small btn-danger" onclick="deleteLog(${log.rowNumber})">削除</button>
+                    <button class="btn-small btn-primary" onclick="openEditLogModal(${Number(log.rowNumber)}, ${jsArg(isoLocal)}, ${jsArg(log.type)})" style="margin-right: 5px;">編集</button>
+                    <button class="btn-small btn-danger" onclick="deleteLog(${Number(log.rowNumber)})">削除</button>
                 </td>
             </tr>
         `;
@@ -858,20 +872,29 @@ function openEditLogModal(rowNumber, isoLocalTime, type) {
     document.getElementById('edit-log-modal').classList.remove('hidden');
 }
 
+// 画面に出している打刻（行番号で探す）。記録先で「同じ行か」を確かめるために送る
+function expectOfLogRow(rowNumber) {
+    const log = monthlyLogs.find(item => Number(item.rowNumber) === Number(rowNumber));
+    return log ? { serverTime: log.serverTime, userId: log.userId, type: log.type } : null;
+}
+
 async function saveLogEdit() {
     const row = document.getElementById('edit-log-row').value;
     const timeVal = document.getElementById('edit-log-time').value;
     const typeVal = document.getElementById('edit-log-type').value;
 
     if (!timeVal) { alert('日時を入力してください'); return; }
+    const newTime = new Date(timeVal);
+    if (isNaN(newTime.getTime())) { alert('日時の形が正しくありません'); return; }
 
     const payload = {
         action: 'update_log', adminPassword: currentPassword, rowNumber: parseInt(row, 10),
-        newServerTime: new Date(timeVal).toISOString(), newType: typeVal
+        expect: expectOfLogRow(row),
+        newServerTime: newTime.toISOString(), newType: typeVal
     };
 
-    await sendPostRequest(payload, '打刻データを修正しました。');
-    document.getElementById('edit-log-modal').classList.add('hidden');
+    const ok = await sendPostRequest(payload, '打刻データを修正しました。');
+    if (ok) document.getElementById('edit-log-modal').classList.add('hidden');
     fetchDashboardData(document.getElementById('month-select').value);
 }
 
@@ -879,7 +902,7 @@ function openAddLogModal() {
     const userSelect = document.getElementById('add-log-user');
     let opts = '<option value="" disabled selected>選択してください</option>';
     for (const [id, user] of Object.entries(currentUsers)) {
-        opts += `<option value="${id}">${user.name}</option>`;
+        opts += `<option value="${escapeHtml(id)}">${escapeHtml(user.name)}</option>`;
     }
     userSelect.innerHTML = opts;
     
@@ -895,21 +918,23 @@ async function saveNewLog() {
     const typeVal = document.getElementById('add-log-type').value;
 
     if (!userId || !timeVal) { alert('すべての項目を入力してください'); return; }
+    const newTime = new Date(timeVal);
+    if (isNaN(newTime.getTime())) { alert('日時の形が正しくありません'); return; }
 
     const payload = {
         action: 'add_log', adminPassword: currentPassword, userId: userId,
         userName: currentUsers[userId].name, type: typeVal,
-        serverTime: new Date(timeVal).toISOString(), clientTime: '手動追加'
+        serverTime: newTime.toISOString(), clientTime: '手動追加'
     };
 
-    await sendPostRequest(payload, '打刻データを手動追加しました。');
-    document.getElementById('add-log-modal').classList.add('hidden');
+    const ok = await sendPostRequest(payload, '打刻データを手動追加しました。');
+    if (ok) document.getElementById('add-log-modal').classList.add('hidden');
     fetchDashboardData(document.getElementById('month-select').value);
 }
 
 async function deleteLog(rowNumber) {
     if (!confirm(`この打刻データを削除してもよろしいですか？\n※元に戻せません`)) return;
-    const payload = { action: 'delete_log', adminPassword: currentPassword, rowNumber: rowNumber };
+    const payload = { action: 'delete_log', adminPassword: currentPassword, rowNumber: rowNumber, expect: expectOfLogRow(rowNumber) };
     await sendPostRequest(payload, '打刻データを削除しました。');
     fetchDashboardData(document.getElementById('month-select').value);
 }
@@ -921,10 +946,10 @@ function renderUserTable(usersData) {
     for (const [id, user] of Object.entries(usersData)) {
         html += `
             <tr>
-                <td>${id}</td><td>${user.name}</td><td>${user.breakMinutes} 分</td>
+                <td>${escapeHtml(id)}</td><td>${escapeHtml(user.name)}</td><td>${escapeHtml(user.breakMinutes)} 分</td>
                 <td>
-                    <button class="btn-small btn-danger" onclick="deleteUser('${id}')">削除</button>
-                    <button class="btn-small btn-primary" onclick="editUser('${id}', '${user.name}', '${user.breakMinutes || 0}')" style="margin-left: 5px;">編集</button>
+                    <button class="btn-small btn-danger" onclick="deleteUser(${jsArg(id)})">削除</button>
+                    <button class="btn-small btn-primary" onclick="editUser(${jsArg(id)}, ${jsArg(user.name)}, ${jsArg(user.breakMinutes || 0)})" style="margin-left: 5px;">編集</button>
                 </td>
             </tr>
         `;
@@ -939,7 +964,7 @@ function editUser(id, name, breakMins) {
     
     // UX改善: ボタンの見た目を変え、上部へスクロールする
     const btn = document.getElementById('btn-add-user');
-    btn.innerHTML = `✅ ${name} さんの情報を更新`;
+    btn.textContent = `✅ ${name} さんの情報を更新`;
     btn.classList.remove('btn-primary');
     btn.classList.add('btn-success');
     
@@ -951,8 +976,8 @@ async function saveSettings() {
     const email = document.getElementById('setting-email').value;
     if (!pwd) { alert('パスワードは必須です'); return; }
     const payload = { action: 'save_settings', adminPassword: currentPassword, settings: { password: pwd, email: email } };
-    await sendPostRequest(payload, '設定を保存しました。');
-    currentPassword = pwd;
+    const ok = await sendPostRequest(payload, '設定を保存しました。');
+    if (ok) currentPassword = pwd; // 保存できたときだけ、以後の通信で新しいパスワードを使う
 }
 
 async function saveUser() {
@@ -962,14 +987,15 @@ async function saveUser() {
     if (!id || !name || breakMins === '') { alert('すべての項目を入力してください'); return; }
     const payload = { action: 'save_user', adminPassword: currentPassword, user: { id: id, name: name, breakMinutes: parseInt(breakMins, 10) } };
     
+    const ok = await sendPostRequest(payload, '従業員情報を保存しました。');
+    if (!ok) return; // 失敗したときは入力を残して、やり直せるようにする
+
     // UX改善: ボタンを元に戻す
     const btn = document.getElementById('btn-add-user');
-    btn.innerHTML = '追加 / 更新';
+    btn.textContent = '追加 / 更新';
     btn.classList.remove('btn-success');
     btn.classList.add('btn-primary');
-    
-    await sendPostRequest(payload, '従業員情報を保存しました。');
-    
+
     document.getElementById('new-user-id').value = '';
     document.getElementById('new-user-name').value = '';
     document.getElementById('new-user-break').value = '';
@@ -980,13 +1006,6 @@ async function saveUser() {
 async function deleteUser(id) {
     if (!confirm(`ユーザーID: ${id} を削除しますか？`)) return;
     const payload = { action: 'delete_user', adminPassword: currentPassword, userId: id };
-    
-    // ローカル上でも即座に消すことでUXを向上させる
-    if (currentUsers[id]) {
-        delete currentUsers[id];
-        renderUserTable(currentUsers);
-        updateUserViewSelector(currentUsers);
-    }
     
     await sendPostRequest(payload, '従業員を削除しました。');
     
@@ -1000,10 +1019,12 @@ async function sendPostRequest(payload, successMsg) {
     try {
         const response = await fetch(GAS_WEB_APP_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(payload) });
         const result = await response.json();
-        if (result.status === 'success') alert(successMsg);
-        else alert('エラー: ' + result.message);
+        if (result.status === 'success') { alert(successMsg); return true; }
+        alert('エラー: ' + result.message);
+        return false;
     } catch (error) {
         alert('通信エラー: ' + error.message);
+        return false;
     } finally {
         overlay.classList.add('hidden');
     }

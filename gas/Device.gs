@@ -1,5 +1,5 @@
 /**
- * スマート打刻システム - 出退勤スイッチ（ESP32 端末）連携  v1.5.0
+ * スマート打刻システム - 出退勤スイッチ（ESP32 端末）連携  v1.6.0
  *
  * 物理スイッチ端末（ATOM Lite＋トグルスイッチ2個）からの打刻を、
  * 既存の「打刻履歴」シートに Web 画面の打刻と同じ形式で書き込みます。
@@ -26,6 +26,7 @@
  *   見守り：関数 devWatchdog を10分ごとに実行（setupDeviceTriggers で登録）。営業時間中に端末から
  *     30分以上連絡がないと、設定シートの「管理者メールアドレス」へメール。連絡が戻ったらもう一度メール
  *   月次集計：setupDeviceTriggers で、既存の monthlyAggregationAndNotify を毎月1日 8時に実行するよう登録
+ *   v1.6.0〜：記録先の処理が失敗したとき、理由を「端末エラー記録」シートに残す（新しい順に最大200行）
  * 返り値(JSON): {code:"ok"|"warn"|"error", msg, action, st_a, st_b, retry?}
  *   st_a / st_b … "on"（出勤中）/ "off"（出勤中でない）/ "stale"（出勤のまま16時間以上）
  *
@@ -45,6 +46,9 @@ const DEV_TS_PAST_SEC = 48 * 3600;   // 端末の時刻（ts）を信じる範�
 const DEV_TS_FUTURE_SEC = 300;       //                             未来5分まで
 const DEV_WD_GAP_MIN = 30;           // 営業時間中にこれ以上連絡がなければ知らせる
 const DEV_WD_PROP = 'DEV_WD_ALERT';  // 知らせ済みの印（スクリプトプロパティ）
+const DEV_ERR_SHEET = '端末エラー記録';
+const DEV_ERR_HEAD = ['時刻', '種類', 'イベントID', '内容'];
+const DEV_ERR_MAX_ROWS = 200;        // これより古い行は消す
 
 /* ======================= 初期設定（エディタから1回実行） ======================= */
 function setupDevice() {
@@ -104,7 +108,10 @@ function handleDeviceRequest_(e) {
     const id = String(p.id || '').slice(0, 40);
 
     const lock = LockService.getScriptLock();
-    if (!lock.tryLock(25000)) return devJson_({ code: 'error', msg: '混み合っています', retry: true });
+    if (!lock.tryLock(25000)) {
+      devLogError_(p, 'ほかの処理が終わらず、25秒待っても順番が来なかった');
+      return devJson_({ code: 'error', msg: '混み合っています', retry: true });
+    }
     try {
       // 同じイベントの再送なら前回の結果を返す（二重記録防止）
       const cache = CacheService.getScriptCache();
@@ -160,7 +167,28 @@ function handleDeviceRequest_(e) {
       lock.releaseLock();
     }
   } catch (err) {
+    devLogError_(p, (err && err.message) || String(err));
     return devJson_({ code: 'error', msg: 'サーバーエラー: ' + err.message, retry: true });
+  }
+}
+
+/** 記録先の処理が失敗した理由を「端末エラー記録」シートの2行目に足す（新しい順）。ここで失敗しても何もしない */
+function devLogError_(p, message) {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let sh = ss.getSheetByName(DEV_ERR_SHEET);
+    if (!sh) {
+      sh = ss.insertSheet(DEV_ERR_SHEET);
+      sh.getRange(1, 1, 1, DEV_ERR_HEAD.length).setValues([DEV_ERR_HEAD]);
+      sh.setFrozenRows(1);
+    }
+    const kind = p.ping ? '接続確認' : ((p.slot === 'a' ? '左' : (p.slot === 'b' ? '右' : '?')) + ' ' + devSafe_(p.action, 10));
+    sh.insertRowAfter(1);
+    sh.getRange(2, 1, 1, DEV_ERR_HEAD.length).setValues([[new Date(), kind, devSafe_(p.id, 40), devSafe_(message, 300)]]);
+    const extra = sh.getLastRow() - (DEV_ERR_MAX_ROWS + 1);
+    if (extra > 0) sh.deleteRows(DEV_ERR_MAX_ROWS + 2, extra);
+  } catch (e) {
+    // 記録に失敗しても、端末への返事は止めない
   }
 }
 

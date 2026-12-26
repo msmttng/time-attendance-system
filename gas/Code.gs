@@ -1,12 +1,14 @@
 /**
  * スマート打刻システム - GAS バックエンド (従業員個別詳細勤務表・契約個人設定・承認管理対応版)
  * v1.3.0: 出退勤スイッチ（ESP32 端末）連携を追加（処理本体は Device.gs）
+ * v1.6.0: 打刻の入力チェック、当日の状態判定の見直し、管理画面からの編集・削除の取り違え防止
  */
 
 const LOG_SHEET_NAME = '打刻履歴';
 const EMP_SHEET_NAME = '従業員';
 const DAILY_SHEET_NAME = '日別勤務データ';
 const SETTING_SHEET_NAME = '設定';
+const PUNCH_SCAN_ROWS = 1500;   // 当日の状態を調べるとき、打刻履歴を下から何行見るか
 
 function setupSheets() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -107,29 +109,32 @@ function getTodayPunchStatus(userId) {
   
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOG_SHEET_NAME);
   if (!sheet) return 'none';
-  
-  const data = sheet.getDataRange().getValues();
+
+  // 今日のその人の打刻のうち、いちばん新しいもので決める（行の並び順には頼らない）
+  //   出勤が1件もない → 'none' ／ 最後が出勤 → 'in' ／ 最後が退勤 → 'out'
   let punchStatus = 'none';
-  let hasIn = false;
-  let hasOut = false;
-  
-  for (let i = data.length - 1; i >= 1; i--) {
-    const rowDate = data[i][0];
-    if (!rowDate) continue;
-    
-    const rowDateStr = rowDate instanceof Date ? Utilities.formatDate(rowDate, Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(rowDate).substring(0, 10);
-    if (rowDateStr < todayStr) break;
-    
-    if (rowDateStr === todayStr && String(data[i][1]) === String(userId)) {
+  const last = sheet.getLastRow();
+  if (last >= 2) {
+    const start = Math.max(2, last - PUNCH_SCAN_ROWS + 1);
+    const data = sheet.getRange(start, 1, last - start + 1, 4).getValues();
+    let hasIn = false;
+    let lastTime = -1;
+    let lastType = '';
+    for (let i = 0; i < data.length; i++) {
+      const rowDate = data[i][0];
+      if (!rowDate) continue;
+      if (String(data[i][1]) !== String(userId)) continue;
       const type = data[i][3];
+      if (type !== '出勤' && type !== '退勤') continue;
+      const rowDateStr = rowDate instanceof Date ? Utilities.formatDate(rowDate, Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(rowDate).substring(0, 10);
+      if (rowDateStr !== todayStr) continue;
+      const t = rowDate instanceof Date ? rowDate.getTime() : (new Date(rowDate).getTime() || 0);
       if (type === '出勤') hasIn = true;
-      if (type === '退勤') hasOut = true;
+      if (t >= lastTime) { lastTime = t; lastType = type; }
     }
+    if (hasIn) punchStatus = lastType === '出勤' ? 'in' : 'out';
   }
-  
-  if (hasIn && !hasOut) punchStatus = 'in';
-  else if (hasIn && hasOut) punchStatus = 'out';
-  
+
   cache.put(cacheKey, punchStatus, 64800);
   return punchStatus;
 }
@@ -138,6 +143,38 @@ function invalidatePunchCache(userId) {
   const cache = CacheService.getScriptCache();
   const todayStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
   cache.remove(`punch_${todayStr}_${userId}`);
+}
+
+/** 打刻履歴を時刻順に並べ直す（管理画面からの追加・修正のあとに呼ぶ） */
+function sortLogSheet_(sheet) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow > 2) sheet.getRange(2, 1, lastRow - 1, 5).sort({ column: 1, ascending: true });
+}
+
+/**
+ * 管理画面が見ている行と、いまのシートの行が同じかを確かめる。
+ * 画面を開いたあとに打刻が増えたり並び替わったりすると行番号がずれるので、違っていたら止める。
+ * expect = { serverTime: ISO文字列, userId, type }（古い画面は送ってこないので、無ければ確かめない）
+ */
+function assertLogRow_(sheet, rowNumber, expect) {
+  const row = parseInt(rowNumber, 10);
+  if (!(row >= 2) || row > sheet.getLastRow()) throw new Error('対象の打刻が見つかりません。画面を再読み込みしてからやり直してください。');
+  if (!expect) return row;
+  const v = sheet.getRange(row, 1, 1, 4).getValues()[0];
+  const sameTime = v[0] instanceof Date && expect.serverTime && v[0].getTime() === new Date(expect.serverTime).getTime();
+  const sameUser = String(v[1]) === String(expect.userId);
+  const sameType = !expect.type || v[3] === expect.type;
+  if (!sameTime || !sameUser || !sameType) {
+    throw new Error('打刻データが画面を開いたあとに変わっています。画面を再読み込みしてからやり直してください。');
+  }
+  return row;
+}
+
+/** シートに書く文字列：長さを切り、数式として解釈される先頭文字を無害化する */
+function safeCell_(v, max) {
+  let str = String(v == null ? '' : v).slice(0, max);
+  if (/^[=+\-@]/.test(str)) str = "'" + str;
+  return str;
 }
 
 function doPost(e) {
@@ -153,6 +190,17 @@ function doPost(e) {
 
     if (action === 'get_settings') {
       return createSuccessResponse(null, settings);
+    }
+
+    // 書き込みは1つずつ（出退勤スイッチや打刻画面からの記録と同時に動かさない）
+    if (['save_user', 'delete_user', 'update_log', 'delete_log', 'add_log', 'update_daily_status'].includes(action)) {
+      const adminLock = LockService.getScriptLock();
+      if (!adminLock.tryLock(20000)) throw new Error('ほかの処理と重なりました。少し待ってからやり直してください。');
+      try {
+        return handleAdminWrite_(action, payload);
+      } finally {
+        adminLock.releaseLock();
+      }
     }
 
     if (action === 'get_data') {
@@ -223,185 +271,16 @@ function doPost(e) {
       return createSuccessResponse('設定を保存しました。');
     }
     
-    // 従業員の保存・更新 (下位互換性を保ちながら拡張パラメータに対応)
-    if (action === 'save_user') {
-      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(EMP_SHEET_NAME);
-      setupSheets(); // 拡張列が未作成の場合はここで自動作成
-      const data = sheet.getDataRange().getValues();
-      let found = false;
-      const user = payload.user; // id, name, breakMinutes, email, startTime, endTime, standardHours, salary, workType, avatarUrl
-      
-      const newRow = [
-        user.id,
-        user.name,
-        parseInt(user.breakMinutes, 10) || 0,
-        user.email || '',
-        user.startTime || '',
-        user.endTime || '',
-        parseInt(user.standardHours, 10) || 0,
-        parseInt(user.salary, 10) || 0,
-        user.workType || '',
-        user.avatarUrl || ''
-      ];
-
-      for (let i = 1; i < data.length; i++) {
-        if (String(data[i][0]) === String(user.id)) {
-          const oldRow = data[i];
-          const mergedRow = [
-            user.id,
-            user.name !== undefined ? user.name : oldRow[1],
-            user.breakMinutes !== undefined ? parseInt(user.breakMinutes, 10) : oldRow[2],
-            user.email !== undefined ? user.email : (oldRow[3] || ''),
-            user.startTime !== undefined ? user.startTime : (oldRow[4] || ''),
-            user.endTime !== undefined ? user.endTime : (oldRow[5] || ''),
-            user.standardHours !== undefined ? parseInt(user.standardHours, 10) : (oldRow[6] || 0),
-            user.salary !== undefined ? parseInt(user.salary, 10) : (oldRow[7] || 0),
-            user.workType !== undefined ? user.workType : (oldRow[8] || ''),
-            user.avatarUrl !== undefined ? user.avatarUrl : (oldRow[9] || '')
-          ];
-          sheet.getRange(i+1, 1, 1, mergedRow.length).setValues([mergedRow]);
-          found = true;
-          break;
-        }
-      }
-      if (!found) sheet.appendRow(newRow);
-      CacheService.getScriptCache().remove('users_v1');
-      return createSuccessResponse('従業員情報を保存しました。');
-    }
-    
-    if (action === 'delete_user') {
-      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(EMP_SHEET_NAME);
-      const data = sheet.getDataRange().getValues();
-      for (let i = 1; i < data.length; i++) {
-        if (String(data[i][0]) === String(payload.userId)) {
-          sheet.deleteRow(i+1);
-          CacheService.getScriptCache().remove('users_v1');
-          return createSuccessResponse('従業員を削除しました。');
-        }
-      }
-      throw new Error('ユーザーが見つかりません。');
-    }
-
-    // --- 打刻履歴の更新 ---
-    if (action === 'update_log') {
-      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOG_SHEET_NAME);
-      if (!sheet) throw new Error('打刻履歴シートが見つかりません');
-      const row = payload.rowNumber;
-      const userId = sheet.getRange(row, 2).getValue();
-      if (payload.newServerTime) {
-        sheet.getRange(row, 1).setValue(new Date(payload.newServerTime));
-      }
-      if (payload.newType) {
-        sheet.getRange(row, 4).setValue(payload.newType);
-      }
-      invalidatePunchCache(userId);
-      return createSuccessResponse('打刻データを更新しました。');
-    }
-
-    // --- 打刻履歴の削除 ---
-    if (action === 'delete_log') {
-      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOG_SHEET_NAME);
-      if (!sheet) throw new Error('打刻履歴シートが見つかりません');
-      const userId = sheet.getRange(payload.rowNumber, 2).getValue();
-      sheet.deleteRow(payload.rowNumber);
-      invalidatePunchCache(userId);
-      return createSuccessResponse('打刻データを削除しました。');
-    }
-
-    // --- 打刻の手動追加 ---
-    if (action === 'add_log') {
-      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOG_SHEET_NAME);
-      if (!sheet) throw new Error('打刻履歴シートが見つかりません');
-      const serverTime = new Date(payload.serverTime);
-      sheet.appendRow([serverTime, payload.userId, payload.userName, payload.type, payload.clientTime || '手動追加']);
-      
-      const lastRow = sheet.getLastRow();
-      if (lastRow > 2) {
-        sheet.getRange(2, 1, lastRow - 1, 5).sort({column: 1, ascending: true});
-      }
-      invalidatePunchCache(payload.userId);
-      return createSuccessResponse('打刻データを追加しました。');
-    }
-
-    // --- 日別勤務データの保存（有給/欠勤などの区分、承認/差戻し状態、日報メモ） ---
-    if (action === 'update_daily_status') {
-      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(DAILY_SHEET_NAME);
-      if (!sheet) throw new Error('日別勤務データシートが見つかりません');
-      const data = sheet.getDataRange().getValues();
-      const { date, userId, type, status, report } = payload; // date: YYYY-MM-DD
-      let found = false;
-      
-      for (let i = 1; i < data.length; i++) {
-        const rowDateStr = data[i][0] instanceof Date ? Utilities.formatDate(data[i][0], Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(data[i][0]);
-        if (rowDateStr === date && String(data[i][1]) === String(userId)) {
-          if (type !== undefined) sheet.getRange(i+1, 3).setValue(type);
-          if (status !== undefined) sheet.getRange(i+1, 4).setValue(status);
-          if (report !== undefined) sheet.getRange(i+1, 5).setValue(report);
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        sheet.appendRow([new Date(date), userId, type || '', status || '', report || '']);
-      }
-      // --- 出勤・退勤時刻の修正処理 ---
-      if (payload.inTime !== undefined || payload.outTime !== undefined) {
-        const logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOG_SHEET_NAME);
-        if (logSheet) {
-          const logData = logSheet.getDataRange().getValues();
-          let inRowIndex = -1;
-          let outRowIndex = -1;
-          
-          for (let j = 1; j < logData.length; j++) {
-            const logDateStr = logData[j][0] instanceof Date ? Utilities.formatDate(logData[j][0], Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(logData[j][0]).substring(0,10);
-            if (logDateStr === date && String(logData[j][1]) === String(userId)) {
-              if (logData[j][3] === '出勤') inRowIndex = j + 1;
-              if (logData[j][3] === '退勤') outRowIndex = j + 1;
-            }
-          }
-          
-          let rowsToDelete = [];
-          
-          if (payload.inTime !== undefined) {
-            if (payload.inTime === '') {
-              if (inRowIndex !== -1) rowsToDelete.push(inRowIndex);
-            } else {
-              const newInDate = new Date(`${date}T${payload.inTime}:00+09:00`);
-              if (inRowIndex !== -1) {
-                logSheet.getRange(inRowIndex, 1).setValue(newInDate);
-              } else {
-                logSheet.appendRow([newInDate, userId, payload.userName || '', '出勤', '管理者修正']);
-              }
-            }
-          }
-          
-          if (payload.outTime !== undefined) {
-            if (payload.outTime === '') {
-              if (outRowIndex !== -1) rowsToDelete.push(outRowIndex);
-            } else {
-              const newOutDate = new Date(`${date}T${payload.outTime}:00+09:00`);
-              if (outRowIndex !== -1) {
-                logSheet.getRange(outRowIndex, 1).setValue(newOutDate);
-              } else {
-                logSheet.appendRow([newOutDate, userId, payload.userName || '', '退勤', '管理者修正']);
-              }
-            }
-          }
-          
-          rowsToDelete.sort((a,b) => b - a).forEach(r => logSheet.deleteRow(r));
-          invalidatePunchCache(userId);
-        }
-      }
-
-      return createSuccessResponse('日別勤務データを更新しました。');
-    }
-
     // --- 通常の打刻 ---
     if (action === 'clock_in_out') {
-      const { userId, userName, type, timestamp } = payload;
-      
+      const { userId, type } = payload;
+      if (type !== 'in' && type !== 'out') throw new Error('打刻の種類が正しくありません');
+
       const publicUsers = getPublicEmployees();
       if (!publicUsers[userId]) throw new Error('未登録のユーザーです。');
+      // 氏名は送られてきたものを使わず、従業員シートのものを書く（なりすまし・数式の混入を防ぐ）
+      const userName = publicUsers[userId].name;
+      const timestamp = safeCell_(payload.timestamp, 40);
       
       const lock = LockService.getScriptLock();
       try {
@@ -409,6 +288,7 @@ function doPost(e) {
         
         const currentStatus = getTodayPunchStatus(userId);
         if (type === 'in' && currentStatus === 'in') throw new Error('本日は既に出勤済みです');
+        if (type === 'in' && currentStatus === 'out') throw new Error('本日は既に退勤済みです');
         if (type === 'out' && currentStatus === 'none') throw new Error('本日の出勤打刻がありません');
         if (type === 'out' && currentStatus === 'out') throw new Error('本日は既に退勤済みです');
         
@@ -417,7 +297,11 @@ function doPost(e) {
         if (!sheet) { setupSheets(); throw new Error(`シート「${LOG_SHEET_NAME}」が見つかりません。`); }
         
         const typeText = type === 'in' ? '出勤' : '退勤';
+        // 直前の行より古い時刻にならないかを見て、なっていれば時刻順に戻す（端末が遅れて送った記録のあとなど）
+        const prevRow = sheet.getLastRow();
+        const prevTime = prevRow >= 2 ? sheet.getRange(prevRow, 1).getValue() : null;
         sheet.appendRow([serverTime, userId, userName, typeText, timestamp]);
+        if (prevTime instanceof Date && prevTime.getTime() > serverTime.getTime()) sortLogSheet_(sheet);
         
         const newStatus = type === 'in' ? 'in' : 'out';
         const todayStr = Utilities.formatDate(serverTime, Session.getScriptTimeZone(), 'yyyy-MM-dd');
@@ -434,6 +318,195 @@ function doPost(e) {
   } catch (error) {
     return createErrorResponse(error.message);
   }
+}
+
+/** 管理画面からの書き込み（doPost で認証とロックを済ませてから呼ばれる） */
+function handleAdminWrite_(action, payload) {
+  // 従業員の保存・更新 (下位互換性を保ちながら拡張パラメータに対応)
+  if (action === 'save_user') {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(EMP_SHEET_NAME);
+    setupSheets(); // 拡張列が未作成の場合はここで自動作成
+    const data = sheet.getDataRange().getValues();
+    let found = false;
+    const user = payload.user; // id, name, breakMinutes, email, startTime, endTime, standardHours, salary, workType, avatarUrl
+    
+    const newRow = [
+      user.id,
+      user.name,
+      parseInt(user.breakMinutes, 10) || 0,
+      user.email || '',
+      user.startTime || '',
+      user.endTime || '',
+      parseInt(user.standardHours, 10) || 0,
+      parseInt(user.salary, 10) || 0,
+      user.workType || '',
+      user.avatarUrl || ''
+    ];
+
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]) === String(user.id)) {
+        const oldRow = data[i];
+        const mergedRow = [
+          user.id,
+          user.name !== undefined ? user.name : oldRow[1],
+          user.breakMinutes !== undefined ? parseInt(user.breakMinutes, 10) : oldRow[2],
+          user.email !== undefined ? user.email : (oldRow[3] || ''),
+          user.startTime !== undefined ? user.startTime : (oldRow[4] || ''),
+          user.endTime !== undefined ? user.endTime : (oldRow[5] || ''),
+          user.standardHours !== undefined ? parseInt(user.standardHours, 10) : (oldRow[6] || 0),
+          user.salary !== undefined ? parseInt(user.salary, 10) : (oldRow[7] || 0),
+          user.workType !== undefined ? user.workType : (oldRow[8] || ''),
+          user.avatarUrl !== undefined ? user.avatarUrl : (oldRow[9] || '')
+        ];
+        sheet.getRange(i+1, 1, 1, mergedRow.length).setValues([mergedRow]);
+        found = true;
+        break;
+      }
+    }
+    if (!found) sheet.appendRow(newRow);
+    CacheService.getScriptCache().remove('users_v1');
+    return createSuccessResponse('従業員情報を保存しました。');
+  }
+  
+  if (action === 'delete_user') {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(EMP_SHEET_NAME);
+    const data = sheet.getDataRange().getValues();
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0]) === String(payload.userId)) {
+        sheet.deleteRow(i+1);
+        CacheService.getScriptCache().remove('users_v1');
+        return createSuccessResponse('従業員を削除しました。');
+      }
+    }
+    throw new Error('ユーザーが見つかりません。');
+  }
+
+  // --- 打刻履歴の更新 ---
+  if (action === 'update_log') {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOG_SHEET_NAME);
+    if (!sheet) throw new Error('打刻履歴シートが見つかりません');
+    const row = assertLogRow_(sheet, payload.rowNumber, payload.expect);
+    const userId = sheet.getRange(row, 2).getValue();
+    if (payload.newServerTime) {
+      const newTime = new Date(payload.newServerTime);
+      if (isNaN(newTime.getTime())) throw new Error('日時の形が正しくありません');
+      sheet.getRange(row, 1).setValue(newTime);
+    }
+    if (payload.newType) {
+      if (payload.newType !== '出勤' && payload.newType !== '退勤') throw new Error('打刻の種類が正しくありません');
+      sheet.getRange(row, 4).setValue(payload.newType);
+    }
+    sortLogSheet_(sheet);
+    invalidatePunchCache(userId);
+    return createSuccessResponse('打刻データを更新しました。');
+  }
+
+  // --- 打刻履歴の削除 ---
+  if (action === 'delete_log') {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOG_SHEET_NAME);
+    if (!sheet) throw new Error('打刻履歴シートが見つかりません');
+    const delRow = assertLogRow_(sheet, payload.rowNumber, payload.expect);
+    const userId = sheet.getRange(delRow, 2).getValue();
+    sheet.deleteRow(delRow);
+    invalidatePunchCache(userId);
+    return createSuccessResponse('打刻データを削除しました。');
+  }
+
+  // --- 打刻の手動追加 ---
+  if (action === 'add_log') {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOG_SHEET_NAME);
+    if (!sheet) throw new Error('打刻履歴シートが見つかりません');
+    const serverTime = new Date(payload.serverTime);
+    if (isNaN(serverTime.getTime())) throw new Error('日時の形が正しくありません');
+    if (payload.type !== '出勤' && payload.type !== '退勤') throw new Error('打刻の種類が正しくありません');
+    sheet.appendRow([serverTime, payload.userId, payload.userName, payload.type, payload.clientTime || '手動追加']);
+    sortLogSheet_(sheet);
+    invalidatePunchCache(payload.userId);
+    return createSuccessResponse('打刻データを追加しました。');
+  }
+
+  // --- 日別勤務データの保存（有給/欠勤などの区分、承認/差戻し状態、日報メモ） ---
+  if (action === 'update_daily_status') {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(DAILY_SHEET_NAME);
+    if (!sheet) throw new Error('日別勤務データシートが見つかりません');
+    const data = sheet.getDataRange().getValues();
+    const { date, userId, type, status, report } = payload; // date: YYYY-MM-DD
+    let found = false;
+    
+    for (let i = 1; i < data.length; i++) {
+      const rowDateStr = data[i][0] instanceof Date ? Utilities.formatDate(data[i][0], Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(data[i][0]);
+      if (rowDateStr === date && String(data[i][1]) === String(userId)) {
+        if (type !== undefined) sheet.getRange(i+1, 3).setValue(type);
+        if (status !== undefined) sheet.getRange(i+1, 4).setValue(status);
+        if (report !== undefined) sheet.getRange(i+1, 5).setValue(report);
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      sheet.appendRow([new Date(date), userId, type || '', status || '', report || '']);
+    }
+    // --- 出勤・退勤時刻の修正処理 ---
+    if (payload.inTime !== undefined || payload.outTime !== undefined) {
+      const logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(LOG_SHEET_NAME);
+      if (logSheet) {
+        const logData = logSheet.getDataRange().getValues();
+        // 画面の表示と同じ行を直す：その日の「最初の出勤」と「最後の退勤」
+        let inRowIndex = -1, inRowTime = null;
+        let outRowIndex = -1, outRowTime = null;
+        
+        for (let j = 1; j < logData.length; j++) {
+          const cell = logData[j][0];
+          const logDateStr = cell instanceof Date ? Utilities.formatDate(cell, Session.getScriptTimeZone(), 'yyyy-MM-dd') : String(cell).substring(0,10);
+          if (logDateStr === date && String(logData[j][1]) === String(userId)) {
+            const t = cell instanceof Date ? cell : new Date(cell);
+            if (logData[j][3] === '出勤' && (inRowTime === null || t.getTime() < inRowTime.getTime())) { inRowIndex = j + 1; inRowTime = t; }
+            if (logData[j][3] === '退勤' && (outRowTime === null || t.getTime() >= outRowTime.getTime())) { outRowIndex = j + 1; outRowTime = t; }
+          }
+        }
+        // 時刻（時:分）が変わっていない行は書き換えない（秒まで入った元の記録を残す）
+        const sameHm = (d, hm) => d && !isNaN(d.getTime()) && Utilities.formatDate(d, Session.getScriptTimeZone(), 'HH:mm') === hm;
+        
+        let rowsToDelete = [];
+        
+        if (payload.inTime !== undefined) {
+          if (payload.inTime === '') {
+            if (inRowIndex !== -1) rowsToDelete.push(inRowIndex);
+          } else {
+            const newInDate = new Date(`${date}T${payload.inTime}:00+09:00`);
+            if (isNaN(newInDate.getTime())) throw new Error('出勤時刻の形が正しくありません');
+            if (inRowIndex !== -1) {
+              if (!sameHm(inRowTime, payload.inTime)) logSheet.getRange(inRowIndex, 1).setValue(newInDate);
+            } else {
+              logSheet.appendRow([newInDate, userId, payload.userName || '', '出勤', '管理者修正']);
+            }
+          }
+        }
+        
+        if (payload.outTime !== undefined) {
+          if (payload.outTime === '') {
+            if (outRowIndex !== -1) rowsToDelete.push(outRowIndex);
+          } else {
+            const newOutDate = new Date(`${date}T${payload.outTime}:00+09:00`);
+            if (isNaN(newOutDate.getTime())) throw new Error('退勤時刻の形が正しくありません');
+            if (outRowIndex !== -1) {
+              if (!sameHm(outRowTime, payload.outTime)) logSheet.getRange(outRowIndex, 1).setValue(newOutDate);
+            } else {
+              logSheet.appendRow([newOutDate, userId, payload.userName || '', '退勤', '管理者修正']);
+            }
+          }
+        }
+        
+        rowsToDelete.sort((a,b) => b - a).forEach(r => logSheet.deleteRow(r));
+        sortLogSheet_(logSheet);   // 時刻を直した行・足した行を時刻順に戻す
+        invalidatePunchCache(userId);
+      }
+    }
+
+    return createSuccessResponse('日別勤務データを更新しました。');
+  }
+
+  throw new Error('不明なアクションです');
 }
 
 function doGet(e) {

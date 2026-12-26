@@ -7,9 +7,9 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=1.6.0">
 </head>
-<body>
+<body class="punch-page">
     <div class="background-animation"></div>
     <div class="container glass-panel">
         <header>
@@ -28,9 +28,10 @@
                 <div class="custom-select-wrapper">
                     <select id="user-select" class="custom-select">
                         <option value="" disabled selected>選択してください</option>
-                        <!-- config.jsから動的に生成されます -->
+                        <!-- script.js が記録先から取得して生成します -->
                     </select>
                 </div>
+                <p id="user-status" class="user-status" role="status" aria-live="polite"></p>
             </div>
 
             <div class="action-buttons">
@@ -42,7 +43,7 @@
                 </button>
             </div>
 
-            <div id="status-message" class="status-message hidden">
+            <div id="status-message" class="status-message hidden" role="status" aria-live="polite">
                 <!-- Status messages will be injected here -->
             </div>
         </main>
@@ -61,6 +62,6 @@
         <p>送信中...</p>
     </div>
 
-    <script src="script.js"></script>
+    <script src="script.js?v=1.6.0"></script>
 </body>
 </html>
